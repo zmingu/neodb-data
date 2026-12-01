@@ -112,11 +112,6 @@ jobs:
                 exit 1
               fi
 
-              if [ "$remote_count" -eq "$local_count" ]; then
-                echo "No update for ${key}"
-                continue
-              fi
-
               # 曾经有数据的分类不允许被空列表悄悄覆盖（例如 token 失效时）。
               if [ "$remote_count" -eq 0 ] && [ "$local_count" -gt 0 ]; then
                 echo "Refusing to replace ${key} with an empty list (local count ${local_count})" >&2
@@ -143,6 +138,12 @@ jobs:
               if [ "$remote_count" -gt 0 ] && [ "$merged_count" -eq 0 ]; then
                 echo "Merged data for ${key} is empty despite remote count ${remote_count}" >&2
                 exit 1
+              fi
+
+              if cmp -s "${local_file}.new" "$local_file"; then
+                echo "No change for ${key}"
+                rm -f "${local_file}.new"
+                continue
               fi
 
               mv "${local_file}.new" "$local_file"
