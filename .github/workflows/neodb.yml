@@ -98,25 +98,19 @@ jobs:
               pages="$(jq -r '.pages' "$first_page")"
 
               local_file="neodb/${key}.json"
-              local_count=0
               if [ -f "$local_file" ]; then
                 if ! jq -e '.data | type == "array"' "$local_file" > /dev/null; then
                   echo "Local file ${local_file} is not a valid shelf JSON; refusing to continue" >&2
                   exit 1
                 fi
-                local_count="$(jq -r '.count // 0' "$local_file")"
               fi
 
-              if ! [[ "$remote_count" =~ ^[0-9]+$ && "$pages" =~ ^[0-9]+$ && "$local_count" =~ ^[0-9]+$ ]]; then
+              if ! [[ "$remote_count" =~ ^[0-9]+$ && "$pages" =~ ^[0-9]+$ ]]; then
                 echo "Unexpected count/pages for ${key}: count=${remote_count} pages=${pages}" >&2
                 exit 1
               fi
 
-              # 曾经有数据的分类不允许被空列表悄悄覆盖（例如 token 失效时）。
-              if [ "$remote_count" -eq 0 ] && [ "$local_count" -gt 0 ]; then
-                echo "Refusing to replace ${key} with an empty list (local count ${local_count})" >&2
-                exit 1
-              fi
+              # 允许合法的清空操作；错误响应已由 fetch_page 的 HTTP/JSON 校验拦截。
 
               for ((i = 2; i <= pages; i++)); do
                 echo "Downloading page ${i} of ${key}"
