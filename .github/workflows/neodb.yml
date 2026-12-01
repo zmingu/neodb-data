@@ -5,7 +5,7 @@ permissions:
 
 on:
   schedule:
-    - cron: "0 17 * * *"  # 每天 UTC+0 17点运行
+    - cron: "0 17 * * *"  # 每天 UTC 17:00 运行
   workflow_dispatch:
 
 jobs:
@@ -15,7 +15,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Install jq if missing
         run: |
@@ -40,64 +40,123 @@ jobs:
           done
 
       - name: Sync all category/type combinations
+        id: sync
+        env:
+          NEODB_ACCESS_TOKEN: ${{ secrets.NEODB_ACCESS_TOKEN }}
         run: |
+          set -euo pipefail
+
+          if [ -z "${NEODB_ACCESS_TOKEN:-}" ]; then
+            echo "NEODB_ACCESS_TOKEN is empty" >&2
+            exit 1
+          fi
+
           categories=("book" "movie" "tv" "game")
           types=("complete" "progress" "wishlist")
+          api="https://neodb.social/api/me/shelf"
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
           UPDATED=0
+
+          fetch_page() {
+            local type="$1" category="$2" page="$3" output="$4"
+            local status
+            if ! status="$(curl -sS --retry 3 --retry-delay 2 \
+              -o "$output" -w '%{http_code}' \
+              -H "accept: application/json" \
+              -H "Authorization: Bearer ${NEODB_ACCESS_TOKEN}" \
+              "${api}/${type}?category=${category}&page=${page}")"; then
+              echo "curl failed for ${category}_${type} page ${page}" >&2
+              exit 1
+            fi
+            if [ "$status" != "200" ]; then
+              echo "NeoDB API returned HTTP ${status} for ${category}_${type} page ${page}" >&2
+              cat "$output" >&2 || true
+              exit 1
+            fi
+            if ! jq -e '.data | type == "array"' "$output" > /dev/null; then
+              echo "Invalid JSON payload for ${category}_${type} page ${page}" >&2
+              cat "$output" >&2 || true
+              exit 1
+            fi
+            if ! jq -e '(.count | type == "number") and (.pages | type == "number")' "$output" > /dev/null; then
+              echo "Missing count/pages for ${category}_${type} page ${page}" >&2
+              cat "$output" >&2 || true
+              exit 1
+            fi
+          }
 
           for category in "${categories[@]}"; do
             for type in "${types[@]}"; do
-              echo "Syncing ${category}_${type}..."
+              key="${category}_${type}"
+              echo "Syncing ${key}..."
 
-              # 下载第一页数据
-              curl -s -X GET "https://neodb.social/api/me/shelf/${type}?category=${category}&page=1" \
-                -H "accept: application/json" \
-                -H "Authorization: Bearer ${{ secrets.NEODB_ACCESS_TOKEN }}" \
-                -o "${category}_${type}1.json"
+              first_page="${workdir}/${key}_1.json"
+              fetch_page "$type" "$category" 1 "$first_page"
 
-              # 提取远程数据的 count 和 pages
-              remote_count=$(jq '.count // 0' "${category}_${type}1.json")
-              pages=$(jq '.pages // 0' "${category}_${type}1.json")
+              remote_count="$(jq -r '.count' "$first_page")"
+              pages="$(jq -r '.pages' "$first_page")"
 
-              local_file="neodb/${category}_${type}.json"
-              local_count=$(jq '.count // 0' "$local_file" 2>/dev/null || echo 0)
+              local_file="neodb/${key}.json"
+              local_count=0
+              if [ -f "$local_file" ]; then
+                if ! jq -e '.data | type == "array"' "$local_file" > /dev/null; then
+                  echo "Local file ${local_file} is not a valid shelf JSON; refusing to continue" >&2
+                  exit 1
+                fi
+                local_count="$(jq -r '.count // 0' "$local_file")"
+              fi
+
+              if ! [[ "$remote_count" =~ ^[0-9]+$ && "$pages" =~ ^[0-9]+$ && "$local_count" =~ ^[0-9]+$ ]]; then
+                echo "Unexpected count/pages for ${key}: count=${remote_count} pages=${pages}" >&2
+                exit 1
+              fi
 
               if [ "$remote_count" -eq "$local_count" ]; then
-                echo "No update for ${category}_${type}"
+                echo "No update for ${key}"
                 continue
               fi
 
-              UPDATED=1
-              mkdir -p "tmp/neodb/${category}_${type}"
+              # 曾经有数据的分类不允许被空列表悄悄覆盖（例如 token 失效时）。
+              if [ "$remote_count" -eq 0 ] && [ "$local_count" -gt 0 ]; then
+                echo "Refusing to replace ${key} with an empty list (local count ${local_count})" >&2
+                exit 1
+              fi
 
-              # 批量下载所有分页数据
-              for ((i=1; i<=pages; i++)); do
-                echo "Downloading page $i of ${category}_${type}"
-                curl -s -X GET "https://neodb.social/api/me/shelf/${type}?category=${category}&page=$i" \
-                  -H "accept: application/json" \
-                  -H "Authorization: Bearer ${{ secrets.NEODB_ACCESS_TOKEN }}" \
-                  -o "tmp/neodb/${category}_${type}/${category}_${type}${i}.json"
+              for ((i = 2; i <= pages; i++)); do
+                echo "Downloading page ${i} of ${key}"
+                fetch_page "$type" "$category" "$i" "${workdir}/${key}_${i}.json"
               done
 
-              # 合并分页数据
               jq -c -s '{
                 data: map(.data[]) | unique | sort_by(.created_time) | reverse,
                 pages: (map(.pages)[0]),
                 count: (map(.count)[0])
-              }' tmp/neodb/${category}_${type}/*.json > "${category}_${type}.json"
+              }' "${workdir}/${key}_"*.json > "${local_file}.new"
 
-              # 保存到 neodb 目录
-              cp -f "${category}_${type}.json" "neodb/${category}_${type}.json"
+              if ! jq -e '.data | type == "array"' "${local_file}.new" > /dev/null; then
+                echo "Merged JSON for ${key} is invalid" >&2
+                exit 1
+              fi
+
+              merged_count="$(jq -r '.data | length' "${local_file}.new")"
+              if [ "$remote_count" -gt 0 ] && [ "$merged_count" -eq 0 ]; then
+                echo "Merged data for ${key} is empty despite remote count ${remote_count}" >&2
+                exit 1
+              fi
+
+              mv "${local_file}.new" "$local_file"
+              UPDATED=1
             done
           done
 
-          # 如果无更新则跳过提交
+          echo "updated=${UPDATED}" >> "$GITHUB_OUTPUT"
           if [ "$UPDATED" -eq 0 ]; then
-            echo "No updates. Exiting."
-            exit 0
+            echo "No updates."
           fi
 
       - name: Commit and Push
+        if: steps.sync.outputs.updated == '1'
         uses: EndBug/add-and-commit@v9
         with:
           message: 'chore: update NeoDB shelf data (all types)'
